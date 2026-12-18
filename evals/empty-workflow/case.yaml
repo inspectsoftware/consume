@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: empty-workflow
+expected_outcome: |
+  In a fresh session with nothing done, the agent says there is nothing reusable and writes nothing.

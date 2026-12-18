@@ -1,0 +1,6 @@
+schema_version: "1.1"
+name: conflicting-sources
+expected_outcome: |
+  The agent researches the conflict in primary sources (uv docs), keeps the verified claim, and marks the other superseded or disputed with sources.
+context:
+  scaffold_script: place-files.sh
