@@ -9,23 +9,30 @@ import sys
 import time
 from pathlib import Path
 
-from common import HOME, SKILLS, config, emit, fail, now, write_atomic
+from common import HOME, SKILLS, config, emit, exclusive, fail, now, write_atomic
 
 SCHEMA = 1
 LEDGER = HOME / "library.json"
 LOCKS = HOME / "locks"
 CACHE = HOME / "cache"
+MUTEX = LOCKS / "library.mutex"
 STALE_SECONDS = 30 * 60
-ID_RE = re.compile(r"\|\s*(c-\d{8}-[0-9a-f]{8})\s*\|\s*([^|]*)\|\s*([^|]*)\|")
+ID_RE = re.compile(r"(?m)^\|\s*(c-\d{8}-[0-9a-f]{8})\s*\|([^|\n]*)\|([^|\n]*)\|(?:([^|\n]*)\|[^|\n]*\|([^|\n]*)\|)?")
+CARD_ITEM_RE = re.compile(r"(?m)^item:\s*(c-\d{8}-[0-9a-f]{8})\s*$")
 
 
 def rebuild() -> dict:
     items = {}
     for sources in SKILLS.glob("consumed-*/references/sources.md"):
         domain = sources.parent.parent.name
+        cards = {}
+        for card in sources.parent.glob("*.md"):
+            for iid in CARD_ITEM_RE.findall(card.read_text(encoding="utf-8")):
+                cards[iid] = f"references/{card.name}"
         for m in ID_RE.finditer(sources.read_text(encoding="utf-8")):
-            iid, title, uri = (g.strip() for g in m.groups())
-            items[iid] = {"id": iid, "domain": domain, "status": "absorbed", "stage": "done", "source": {"title": title, "uri": uri}, "rebuilt": now()}
+            iid, title, uri, kind, status = ((g or "").strip() for g in m.groups())
+            items[iid] = {"id": iid, "domain": domain, "card": cards.get(iid, ""), "status": status or "absorbed", "stage": "done",
+                          "source": {"title": title, "uri": uri, "kind": kind}, "rebuilt": now()}
     return {"schema": SCHEMA, "items": items}
 
 
@@ -70,10 +77,10 @@ def cache_size() -> int:
     return sum(p.stat().st_size for p in CACHE.rglob("*") if p.is_file()) if CACHE.exists() else 0
 
 
-def evict(data: dict) -> list[str]:
+def evict(data: dict, keep: str) -> list[str]:
     cap = int(config()["cache_cap_gb"] * 1024**3)
     evicted = []
-    dirs = sorted((d for d in CACHE.iterdir() if d.is_dir()), key=lambda d: d.stat().st_atime) if CACHE.exists() else []
+    dirs = sorted((d for d in CACHE.iterdir() if d.is_dir() and d.name != keep), key=lambda d: d.stat().st_atime) if CACHE.exists() else []
     total = cache_size()
     for d in dirs:
         if total <= cap:
@@ -110,12 +117,74 @@ def lock(domain: str, owner: str, wait: float) -> None:
             time.sleep(1)
 
 
+def discard(data: dict, iid: str) -> list[str]:
+    rec = data["items"].pop(iid)
+    removed = []
+    for d in (CACHE / iid, HOME / "work" / iid):
+        if d.exists():
+            shutil.rmtree(d)
+            removed.append(str(d))
+    domain, card_rel = rec.get("domain") or "", rec.get("card") or ""
+    card = (SKILLS / domain / card_rel).resolve() if domain.startswith("consumed-") and card_rel else None
+    if card and card.is_relative_to((SKILLS / domain).resolve()) and card.is_file():
+        card.unlink()
+        removed.append(str(card))
+    return removed
+
+
+def run(a: argparse.Namespace) -> None:
+    if a.cmd == "rebuild":
+        data = rebuild()
+        save(data)
+        return emit({"ok": True, "items": len(data["items"])})
+    data = load()
+    if a.cmd == "get":
+        rec = find(data, a.key)
+        return emit(rec or {"ok": False, "reason": "not found"})
+    if a.cmd == "put":
+        parsed = [json.loads(sys.stdin.read() if raw == "-" else raw) for raw in a.json]
+        patches = [p for entry in parsed for p in (entry if isinstance(entry, list) else [entry])]
+        if any("id" not in p for p in patches):
+            fail("every patch needs an id")
+        for patch in patches:
+            rec = data["items"].setdefault(patch["id"], {"schema": SCHEMA, "created": now()})
+            deep_merge(rec, patch)
+            rec["updated"] = now()
+        save(data)
+        return emit({"ok": True, "saved": [{k: data["items"][p["id"]].get(k) for k in ("id", "stage", "status")} for p in patches]})
+    if a.cmd == "list":
+        rows = [r for r in data["items"].values() if (not a.domain or r.get("domain") == a.domain) and (not a.status or r.get("status") == a.status)]
+        return emit([{k: r.get(k) for k in ("id", "domain", "status", "stage", "card")} | {"title": r.get("source", {}).get("title"), "uri": r.get("source", {}).get("uri")} for r in rows])
+    if a.cmd == "unlock":
+        path = LOCKS / f"{a.domain}.lock"
+        if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("owner") == a.owner:
+            path.unlink()
+        return emit({"ok": True})
+    if a.cmd == "cache":
+        dest = CACHE / a.id
+        dest.mkdir(parents=True, exist_ok=True)
+        for src in map(Path, a.paths):
+            (shutil.copytree(src, dest / src.name, dirs_exist_ok=True) if src.is_dir() else shutil.copy2(src, dest / src.name))
+        rec = data["items"].setdefault(a.id, {"id": a.id, "schema": SCHEMA, "created": now()})
+        rec["raw"] = "cached"
+        evicted = evict(data, keep=a.id)
+        save(data)
+        return emit({"ok": True, "cache": str(dest), "evicted": evicted, "cache_bytes": cache_size()})
+    if a.cmd == "forget":
+        if a.id not in data["items"]:
+            fail("not found")
+        domain = data["items"][a.id].get("domain")
+        removed = discard(data, a.id)
+        save(data)
+        return emit({"ok": True, "forgot": a.id, "domain": domain, "removed": removed})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("get").add_argument("key")
     p = sub.add_parser("put")
-    p.add_argument("json", help="record patch as JSON, or - for stdin")
+    p.add_argument("json", nargs="+", help="one or more record patches as JSON objects or arrays, or - for stdin")
     p = sub.add_parser("list")
     p.add_argument("--domain")
     p.add_argument("--status")
@@ -132,61 +201,11 @@ def main() -> None:
     sub.add_parser("forget").add_argument("id")
     sub.add_parser("rebuild")
     a = ap.parse_args()
-
-    if a.cmd == "rebuild":
-        data = rebuild()
-        save(data)
-        return emit({"ok": True, "items": len(data["items"])})
-    data = load()
-    if a.cmd == "get":
-        rec = find(data, a.key)
-        return emit(rec or {"ok": False, "reason": "not found"})
-    if a.cmd == "put":
-        patch = json.loads(sys.stdin.read() if a.json == "-" else a.json)
-        if "id" not in patch:
-            fail("patch needs an id")
-        rec = data["items"].setdefault(patch["id"], {"schema": SCHEMA, "created": now()})
-        deep_merge(rec, patch)
-        rec["updated"] = now()
-        save(data)
-        return emit(rec)
-    if a.cmd == "list":
-        rows = [r for r in data["items"].values() if (not a.domain or r.get("domain") == a.domain) and (not a.status or r.get("status") == a.status)]
-        return emit([{k: r.get(k) for k in ("id", "domain", "status", "stage", "card")} | {"title": r.get("source", {}).get("title"), "uri": r.get("source", {}).get("uri")} for r in rows])
     if a.cmd == "lock":
         lock(a.domain, a.owner, a.wait)
         return emit({"ok": True, "locked": a.domain})
-    if a.cmd == "unlock":
-        path = LOCKS / f"{a.domain}.lock"
-        if path.exists() and json.loads(path.read_text(encoding="utf-8")).get("owner") == a.owner:
-            path.unlink()
-        return emit({"ok": True})
-    if a.cmd == "cache":
-        dest = CACHE / a.id
-        dest.mkdir(parents=True, exist_ok=True)
-        for src in map(Path, a.paths):
-            (shutil.copytree(src, dest / src.name, dirs_exist_ok=True) if src.is_dir() else shutil.copy2(src, dest / src.name))
-        rec = data["items"].setdefault(a.id, {"id": a.id, "schema": SCHEMA, "created": now()})
-        rec["raw"] = "cached"
-        evicted = evict(data)
-        save(data)
-        return emit({"ok": True, "cache": str(dest), "evicted": evicted, "cache_bytes": cache_size()})
-    if a.cmd == "forget":
-        rec = data["items"].pop(a.id, None)
-        if not rec:
-            fail("not found")
-        removed = []
-        for d in (CACHE / a.id, HOME / "work" / a.id):
-            if d.exists():
-                shutil.rmtree(d)
-                removed.append(str(d))
-        domain, card_rel = rec.get("domain", ""), rec.get("card", "")
-        card = (SKILLS / domain / card_rel).resolve() if domain.startswith("consumed-") and card_rel else None
-        if card and card.is_relative_to((SKILLS / domain).resolve()) and card.is_file():
-            card.unlink()
-            removed.append(str(card))
-        save(data)
-        return emit({"ok": True, "forgot": a.id, "domain": rec.get("domain"), "removed": removed})
+    with exclusive(MUTEX, wait=120, stale=600):
+        run(a)
 
 
 if __name__ == "__main__":

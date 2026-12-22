@@ -3,6 +3,8 @@
 # dependencies = ["pymupdf==2.3", "pillow==13.0.0"]
 # ///
 import json
+import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -10,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
-from common import config, emit, sha256_file, HOME
+from common import config, emit, est_tokens, item_id, sha256_file, sha256_text, user_path, HOME
 
 VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com", "twitch.tv", "tiktok.com", "dailymotion.com", "x.com", "twitter.com", "bilibili.com", "streamable.com")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".next", ".cache", ".idea", ".vs"}
@@ -20,13 +22,15 @@ EXT = {
     "document": {"pdf", "docx", "pptx", "xlsx", "xls", "epub", "odt", "rtf", "ipynb"},
     "image": {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "ico"},
     "layered2d": {"psd", "aseprite", "ase", "svg", "kra", "xcf"},
-    "video": {"mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts"},
+    "video": {"mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "m2ts"},
     "audio": {"mp3", "wav", "flac", "ogg", "opus", "m4a", "aac", "wma", "aiff", "aif"},
     "score": {"mid", "midi", "musicxml", "mxl", "abc", "krn"},
     "model3d": {"glb", "gltf", "fbx", "obj", "stl", "ply", "dae", "3ds", "3mf", "usdz", "usd", "usda", "usdc", "wrl", "vox", "amf", "off"},
     "blend": {"blend"},
     "archive": {"zip", "7z", "rar", "tar", "gz", "tgz"},
 }
+INTAKE = Path(__file__).parent.parent / "references" / "intake.md"
+FOLDER_LISTING = 100
 BY_EXT = {e: k for k, exts in EXT.items() for e in exts}
 MAGIC = [
     (b"%PDF", "document", "pdf"), (b"\x89PNG", "image", "png"), (b"\xff\xd8\xff", "image", "jpg"), (b"GIF8", "image", "gif"),
@@ -38,7 +42,10 @@ MAGIC = [
 
 def sniff(path: Path) -> tuple[str, str]:
     ext = path.suffix.lower().lstrip(".")
-    head = path.open("rb").read(64)
+    with path.open("rb") as f:
+        head = f.read(512)
+    if len(head) > 188 and head[0] == head[188] == 0x47:
+        return "video", "ts"
     for magic, kind, real in MAGIC:
         if head.startswith(magic):
             return kind, real
@@ -55,20 +62,19 @@ def sniff(path: Path) -> tuple[str, str]:
         return "audio", "mp3"
     if head[:2] == b"PK":
         try:
-            names = set(zipfile.ZipFile(path).namelist())
+            with zipfile.ZipFile(path) as z:
+                names = set(z.namelist())
         except zipfile.BadZipFile:
             return "unknown", ext
-        for marker, kind, real in (("word/document.xml", "document", "docx"), ("ppt/presentation.xml", "document", "pptx"), ("xl/workbook.xml", "document", "xlsx"), ("META-INF/container.xml", "document", "epub"), ("3D/3dmodel.model", "model3d", "3mf")):
+        for marker, kind, real in (("word/document.xml", "document", "docx"), ("ppt/presentation.xml", "document", "pptx"), ("xl/workbook.xml", "document", "xlsx"), ("mimetype", "document", "epub"), ("3D/3dmodel.model", "model3d", "3mf")):
             if marker in names:
                 return kind, real
         if any(n.endswith((".usdc", ".usda", ".usd")) for n in names):
             return "model3d", "usdz"
-        if any(n.endswith(".xml") for n in names) and "META-INF/container.xml" in names:
-            return "score", "mxl"
+        if "META-INF/container.xml" in names:
+            return ("document", "epub") if any(n.endswith(".opf") for n in names) else ("score", "mxl")
         return "archive", "zip"
-    if b"\x00" in head and ext not in BY_EXT:
-        return "unknown", ext
-    return BY_EXT.get(ext, "text" if b"\x00" not in head else "unknown"), ext
+    return BY_EXT.get(ext, "unknown" if b"\x00" in head else "text"), ext
 
 
 def media_seconds(path: Path) -> float | None:
@@ -79,7 +85,7 @@ def media_seconds(path: Path) -> float | None:
         return None
 
 
-def ledger_hit(sha: str | None, uri: str) -> str | None:
+def ledger_hit(sha: str | None, uri: str) -> dict | None:
     path = HOME / "library.json"
     if not path.exists():
         return None
@@ -90,8 +96,12 @@ def ledger_hit(sha: str | None, uri: str) -> str | None:
     for iid, rec in items.items():
         src = rec.get("source", {})
         if (sha and src.get("sha256") == sha) or (not sha and src.get("uri") == uri):
-            return iid
+            return {"id": iid} | {k: rec.get(k) for k in ("status", "stage", "domain", "updated")}
     return None
+
+
+def identify(entry: dict, digest: str, seen: dict | None) -> dict:
+    return entry | {"id": seen["id"] if seen else item_id(digest), "seen": seen}
 
 
 def probe_file(path: Path, budgets: dict) -> dict:
@@ -126,31 +136,40 @@ def probe_file(path: Path, budgets: dict) -> dict:
             entry["error"] = str(e)
     elif kind in ("text", "code"):
         try:
-            entry["est_tokens"] = len(path.read_text(encoding="utf-8")) // 4
+            entry["est_tokens"] = est_tokens(path.read_text(encoding="utf-8"))
         except UnicodeDecodeError:
-            entry["kind"] = "unknown"
-    entry["seen"] = ledger_hit(entry["sha256"], str(path))
-    return entry
+            if fmt not in BY_EXT:
+                entry["kind"] = "unknown"
+    return identify(entry, entry["sha256"], ledger_hit(entry["sha256"], str(path)))
+
+
+def walk(root: Path):
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(names):
+            yield Path(folder) / name
 
 
 def probe_dir(path: Path, budgets: dict) -> dict:
     if (path / "SKILL.md").exists():
-        return {"input": str(path), "kind": "skill", "files": sum(1 for _ in path.rglob("*") if _.is_file())}
-    counts, files, skipped = Counter(), 0, []
-    for p in path.rglob("*"):
-        if any(part in SKIP_DIRS for part in p.relative_to(path).parts):
+        return identify({"input": str(path), "kind": "skill", "files": len(list(walk(path)))}, sha256_text(str(path)), ledger_hit(None, str(path)))
+    counts, listing, skipped = Counter(), [], []
+    for p in walk(path):
+        rel = p.relative_to(path).as_posix()
+        if p.name.startswith(".env") or p.suffix in (".pem", ".key", ".pfx", ".p12"):
+            skipped.append(rel)
             continue
-        if p.is_file():
-            if p.name.startswith(".env") or p.suffix in (".pem", ".key", ".pfx", ".p12"):
-                skipped.append(str(p.relative_to(path)))
-                continue
-            files += 1
-            counts[BY_EXT.get(p.suffix.lower().lstrip("."), "other")] += 1
+        listing.append(rel)
+        counts[BY_EXT.get(p.suffix.lower().lstrip("."), "other")] += 1
+    files = len(listing)
     is_repo = (path / ".git").exists() or counts["code"] >= max(3, files // 3)
-    return {
-        "input": str(path), "kind": "repo" if is_repo else "folder", "files": files, "by_kind": dict(counts),
-        "skipped_secrets": skipped, "over_budget": files > budgets["code_files"],
+    entry = {
+        "input": str(path), "kind": "repo" if is_repo else "folder", "files": files, "by_kind": dict(counts), "skipped_secrets": skipped,
+        "over_budget": files > budgets["code_files"] or (not is_repo and counts["image"] > budgets["images"]),
     }
+    if not is_repo:
+        entry["listing"] = listing[:FOLDER_LISTING]
+    return identify(entry, sha256_text(str(path)), ledger_hit(None, str(path)))
 
 
 def probe_url(url: str) -> dict:
@@ -164,7 +183,17 @@ def probe_url(url: str) -> dict:
     else:
         ext = Path(u.path).suffix.lower().lstrip(".")
         kind = "file_url" if BY_EXT.get(ext) not in (None, "code", "text") else "web"
-    return {"input": url, "kind": kind, "seen": ledger_hit(None, url)}
+    return identify({"input": url, "kind": kind}, sha256_text(url), ledger_hit(None, url))
+
+
+def recipes(kinds: set[str]) -> str:
+    sections = re.split(r"(?m)^(?=## )", INTAKE.read_text(encoding="utf-8"))
+    wanted = []
+    for section in sections:
+        tags = re.match(r"## .*\[([\w, ]+)\]", section)
+        if tags and kinds & set(tags[1].split(", ")):
+            wanted.append(section.strip())
+    return "\n\n".join(wanted)
 
 
 def main(args: list[str]) -> None:
@@ -174,7 +203,7 @@ def main(args: list[str]) -> None:
         if raw.lower().startswith(("http://", "https://")):
             out.append(probe_url(raw))
             continue
-        path = Path(raw).expanduser()
+        path = user_path(raw)
         if not path.exists():
             out.append({"input": raw, "kind": "missing", "error": "path not found"})
         elif path.is_dir():
@@ -185,6 +214,7 @@ def main(args: list[str]) -> None:
             except OSError as e:
                 out.append({"input": raw, "kind": "unreadable", "error": str(e)})
     emit(out)
+    print("\n" + recipes({e["kind"] for e in out}))
 
 
 if __name__ == "__main__":

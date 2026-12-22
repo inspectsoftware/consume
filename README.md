@@ -40,11 +40,11 @@ flowchart LR
 
 1. **Probe** each input by its content, not its extension, and skip what was already consumed.
 2. **Budget**: huge sources (over 60 pages, 200 PDF pages, 90 minutes of media, 400 code files) are mapped in full, the first slice is consumed, and you are asked before the rest.
-3. **Extract** with the scripts in `scripts/`; subagents read the chunks and return only facts with locators.
-4. **Quiz**: a fresh subagent writes 10 questions from the raw source before anything is distilled.
+3. **Extract** with the scripts in `scripts/`. Up to 20k tokens of text is read directly; more goes to subagents, about 60k tokens each, that return only facts with locators.
+4. **Quiz**: a fresh subagent writes 10 to 20 questions per domain from the raw source before anything is distilled. Sources under 4k tokens skip the quiz and stay **absorbed**.
 5. **Distill** into a **card**: only what the model would not already know, every claim with a locator (page, timestamp, `file:line`, frame), procedures phrased "When [situation] → [action]".
 6. **File** the card into a domain skill. Contradictions with earlier cards are researched in primary sources before anything is replaced; the loser is kept as superseded, or both are marked disputed. A linter blocks tool grants, shell injection lines, prompt-injection text and secrets.
-7. **Verify**: a closed-book quiz (≥ 8/10), an applied task judged blind against a no-skill baseline, and a trigger check that the domain skill fires on fitting prompts (≥ 4/5) and not on near misses (≤ 1/5). Passing all three makes an item **mastered**; otherwise it stays **absorbed** with its gaps listed.
+7. **Verify**: one subagent takes a closed-book quiz (≥ 80%) and an applied task. When the domain's description is new or changed, a trigger check confirms that it fires on fitting prompts (≥ 4/5) and not on near misses (≤ 1/5). Passing makes an item **mastered**; otherwise it stays **absorbed** with its gaps listed. `/consume review` adds a blind comparison against a no-skill baseline.
 8. **Record** it in the ledger, update the optional vault note, and report what Claude can now do.
 
 ## Guides
@@ -57,7 +57,7 @@ flowchart LR
 ```
 SKILL.md           the skill's steps
 references/        intake recipes, distillation, domain skill format, conflicts, verification, library
-scripts/           probe, doc, web, media, music, image, model3d, blend, ledger, lint_skill, vault, trigger_eval, setup
+scripts/           probe, doc, web, media, music, image, model3d, blend, ledger, publish, lint_skill, vault, trigger_eval, setup
 tests/             pytest suite and fixture generator
 evals/             cases for `claude plugin eval`
 ```

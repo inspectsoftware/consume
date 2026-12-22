@@ -9,7 +9,7 @@ import struct
 import subprocess
 from pathlib import Path
 
-from common import emit, work_dir
+from common import emit, user_path, work_dir
 
 TRIMESH_FORMATS = {".glb", ".gltf", ".obj", ".stl", ".ply", ".off", ".3mf"}
 SCRIPTS = Path(__file__).parent
@@ -68,13 +68,26 @@ def mesh_facts(path: Path) -> dict:
     return facts
 
 
+def contact_sheet(images: list[str], target: Path) -> str:
+    from PIL import Image, ImageDraw
+
+    cell, cols = 384, min(4, len(images))
+    canvas = Image.new("RGB", (cell * cols, cell * -(-len(images) // cols)))
+    for i, image in enumerate(images):
+        with Image.open(image) as view:
+            canvas.paste(view.convert("RGB").resize((cell, cell), Image.Resampling.LANCZOS), (i % cols * cell, i // cols * cell))
+        ImageDraw.Draw(canvas).text((i % cols * cell + 8, i // cols * cell + 8), Path(image).stem, fill="white")
+    canvas.save(target)
+    return str(target)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("path")
     ap.add_argument("--id", required=True)
     ap.add_argument("--views", type=int, default=8)
     a = ap.parse_args()
-    path = Path(a.path).resolve()
+    path = user_path(a.path).resolve()
     out = work_dir(a.id)
     result = {"ok": True, "format": path.suffix.lower().lstrip(".")}
     if path.suffix.lower() in TRIMESH_FORMATS:
@@ -92,7 +105,11 @@ def main() -> None:
         subprocess.run([shutil.which("npm") or "npm", "install", "--silent"], cwd=SCRIPTS)
     res = subprocess.run(["node", str(SCRIPTS / "render3d.mjs"), str(path), str(out / "renders"), str(a.views)], capture_output=True, text=True, timeout=300)
     try:
-        result["render"] = json.loads(res.stdout.strip().splitlines()[-1])
+        render = json.loads(res.stdout.strip().splitlines()[-1])
+        images = render.pop("images", [])
+        if images:
+            render |= {"sheet": contact_sheet(images, out / "sheet.png"), "views_dir": str(out / "renders"), "views": len(images)}
+        result["render"] = render
     except (IndexError, json.JSONDecodeError):
         result["render"] = {"ok": False, "reason": (res.stderr or "render failed")[-400:]}
     if not result["render"].get("ok") and "error" in result.get("mesh", {"error": True}):

@@ -8,9 +8,10 @@ from pathlib import Path
 
 from PIL import ExifTags, Image, ImageOps
 
-from common import emit, fail, work_dir
+from common import emit, fail, user_path, work_dir
 
 MAX_EDGE = 1568
+LAYERS_SHOWN = 200
 EXIF_KEEP = {"Make", "Model", "LensModel", "DateTimeOriginal", "DateTime", "Software", "Artist", "Copyright", "ExposureTime", "FNumber", "ISOSpeedRatings", "FocalLength", "ImageDescription"}
 
 
@@ -86,14 +87,18 @@ def psd(path: Path, out: Path) -> dict:
     def walk(layers, depth=0):
         rows = []
         for layer in layers:
-            rows.append({"depth": depth, "name": layer.name, "kind": layer.kind, "visible": layer.visible, "opacity": layer.opacity,
-                         "blend": str(layer.blend_mode).split(".")[-1], "bbox": list(layer.bbox), "text": getattr(layer, "text", None) if layer.kind == "type" else None})
+            blend = str(layer.blend_mode).split(".")[-1].lower()
+            traits = [layer.kind, "" if blend in ("normal", "pass_through") else blend, "" if layer.opacity == 255 else f"{layer.opacity / 255:.0%}",
+                      "" if layer.visible else "hidden", f"text: {layer.text[:200]!r}" if layer.kind == "type" else ""]
+            rows.append("  " * depth + f"{layer.name} [{', '.join(t for t in traits if t)}] {'x'.join(map(str, layer.size))}@{layer.left},{layer.top}")
             if layer.is_group():
                 rows += walk(layer, depth + 1)
         return rows
 
     composite = doc.composite()
-    return {"size": [doc.width, doc.height], "color_mode": str(doc.color_mode).split(".")[-1], "layers": walk(doc),
+    layers = walk(doc)
+    (out / "layers.txt").write_text("\n".join(layers), encoding="utf-8")
+    return {"size": [doc.width, doc.height], "color_mode": str(doc.color_mode).split(".")[-1], "layer_count": len(layers), "layers": layers[:LAYERS_SHOWN], "all_layers": str(out / "layers.txt"),
             "view": save(composite, out / "view.png"), "palette": palette(composite)}
 
 
@@ -130,7 +135,7 @@ def main() -> None:
     ap.add_argument("path")
     ap.add_argument("--id", required=True)
     a = ap.parse_args()
-    path = Path(a.path)
+    path = user_path(a.path)
     out = work_dir(a.id)
     ext = path.suffix.lower()
     try:

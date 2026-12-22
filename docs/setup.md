@@ -95,7 +95,7 @@ Create `~/.claude/consume/config.json` to change any default:
 cd ~/.claude/skills/consume/tests
 uv run --python 3.13 --with pytest --with pyyaml pytest -q
 ```
-14 tests generate their own fixtures (speech via Windows text-to-speech, so the speech-based tests need Windows) and take about a minute after the first-run downloads. The trigger test makes billed `claude -p` runs and only runs with `CONSUME_TRIGGER_TESTS=1`.
+The tests generate their own fixtures (speech via Windows text-to-speech, so the speech-based tests need Windows) and take about four minutes in sequence after the first-run downloads; add `--with pytest-xdist` and `-n 4` to run them in parallel. The trigger test makes billed `claude -p` runs and only runs with `CONSUME_TRIGGER_TESTS=1`.
 
 ## Uninstall
 

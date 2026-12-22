@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from common import SKILLS, emit, redact
+from common import SKILLS, emit, fail, redact, user_path
 
 ALLOWED_KEYS = {"name", "description", "when_to_use"}
 ALLOWED_SUFFIXES = {".md", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -19,6 +19,8 @@ INJECTION = re.compile(
     re.I,
 )
 RISKY = re.compile(r"allowed-tools\s*:|bypassPermissions|dangerously-skip-permissions|curl [^\n]*\|\s*(ba)?sh|iex\s*\(|Invoke-Expression|rm -rf /|format c:", re.I)
+LINK_RE = re.compile(r"\]\((?!https?:|file:|mailto:|#)([^)#\s]+)(?:#[^)]*)?\)")
+CLAIM_SECTIONS = ("Procedures", "Facts", "Gotchas")
 DESC_MAX, BODY_MAX, COMBINED_MAX = 500, 150, 1536
 
 
@@ -35,6 +37,21 @@ def frontmatter(text: str) -> tuple[dict | None, str, str | None]:
     if not isinstance(data, dict):
         return None, text, "frontmatter is not a mapping"
     return data, text[end + 4:].lstrip("-\r\n"), None
+
+
+def card_fields(text: str) -> dict[str, str]:
+    head = re.match(r"---\n(.*?)\n---", text, re.S)
+    return {k: v.strip("\"'") for k, v in re.findall(r"(?m)^([a-z_]+):[ \t]*(.*?)[ \t]*$", head[1])} if head else {}
+
+
+def claims_without_locator(card: str) -> list[int]:
+    missing, section = [], ""
+    for n, line in enumerate(card.splitlines(), 1):
+        if line.startswith("## "):
+            section = line[3:].strip()
+        elif section in CLAIM_SECTIONS and line.startswith("- ") and not re.search(r"[(\[][^()\[\]]+(\([^()]*\))?[^()\[\]]*[)\]]\W*$", line):
+            missing.append(n)
+    return missing
 
 
 def lint(skill: Path) -> dict:
@@ -86,13 +103,19 @@ def lint(skill: Path) -> dict:
                 errors.append(f"{rel}:{n}: instruction-like text from the source: {line.strip()[:120]}")
             if RISKY.search(line):
                 warnings.append(f"{rel}:{n}: risky command or permission text; keep only if it is domain knowledge, quoted as an example: {line.strip()[:120]}")
+        for target in LINK_RE.findall(text):
+            if not (f.parent / target).exists():
+                errors.append(f"{rel}: broken link {target}")
         _, secrets = redact(text)
         if secrets:
             errors.append(f"{rel}: {secrets} secret-like strings")
         if rel.startswith("references/") and f.name not in ("sources.md", "glossary.md"):
-            card_fm, _, card_err = frontmatter(text)
-            if card_err or "source" not in (card_fm or {}):
-                warnings.append(f"{rel}: card frontmatter should carry source")
+            missing = [key for key in ("source", "item") if not card_fields(text).get(key)]
+            if missing:
+                warnings.append(f"{rel}: card frontmatter lacks {', '.join(missing)}")
+            unlocated = claims_without_locator(text)
+            if unlocated:
+                warnings.append(f"{rel}: {len(unlocated)} claims end without a locator, lines {unlocated[:20]}")
     if not (skill / "references" / "sources.md").exists():
         errors.append("references/sources.md missing")
     return {"ok": not errors, "skill": skill.name, "description_chars": desc_chars, "errors": errors, "warnings": warnings}
@@ -113,7 +136,10 @@ def main() -> None:
     a = ap.parse_args()
     if a.budget:
         return emit(budget())
-    result = lint(Path(a.skill))
+    if not a.skill:
+        fail("name a domain skill, or pass --budget")
+    named = SKILLS / a.skill
+    result = lint(named if named.is_dir() else user_path(a.skill).resolve())
     emit(result)
     raise SystemExit(0 if result["ok"] else 1)
 

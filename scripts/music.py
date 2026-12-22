@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from common import emit, fail, work_dir
+from common import emit, fail, user_path, work_dir
 
 SR = 22050
 NOTES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
@@ -65,8 +65,8 @@ def audio(path: Path, out: Path) -> dict:
     times = np.concatenate([[0.0], beat_times]) if len(beats) > 1 else librosa.frames_to_time(np.arange(sync.shape[1]), sr=SR)
     chords = []
     for t, label in zip(times, labels):
-        if not chords or chords[-1]["chord"] != label:
-            chords.append({"t": mmss(float(t)), "chord": label})
+        if not chords or chords[-1].split()[1] != label:
+            chords.append(f"{mmss(float(t))} {label}")
     features = np.vstack([librosa.util.normalize(chroma, axis=0), librosa.util.normalize(librosa.feature.mfcc(y=y, sr=SR, n_mfcc=13), axis=1)])
     k = int(np.clip(seconds // 30, 2, 10))
     bounds = librosa.segment.agglomerative(features, k) if features.shape[1] > k else np.array([0])
@@ -110,7 +110,7 @@ def score(path: Path) -> dict:
     by_measure = []
     for m in list(chords.recurse().getElementsByClass("Measure"))[:128]:
         names = [c.pitchedCommonName for c in m.recurse().getElementsByClass("Chord") if len(c.pitches) > 1]
-        by_measure.append({"measure": m.number, "chords": list(dict.fromkeys(names))[:4]})
+        by_measure.append(f"{m.number}: {', '.join(list(dict.fromkeys(names))[:4]) or '-'}")
     melody = []
     if s.parts:
         for n in list(s.parts[0].recurse().notesAndRests)[:200]:
@@ -127,7 +127,7 @@ def main() -> None:
     ap.add_argument("path")
     ap.add_argument("--id", required=True)
     a = ap.parse_args()
-    path = Path(a.path)
+    path = user_path(a.path)
     out = work_dir(a.id)
     is_score = path.suffix.lower() in (".mid", ".midi", ".musicxml", ".mxl", ".xml", ".abc", ".krn")
     emit({"ok": True, "kind": "score" if is_score else "audio", **(score(path) if is_score else audio(path, out))})

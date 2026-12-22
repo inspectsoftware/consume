@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -60,6 +61,10 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def user_path(raw: str) -> Path:
+    return Path(raw).expanduser()
+
+
 def item_id(digest: str) -> str:
     return f"c-{datetime.now():%Y%m%d}-{digest[:8]}"
 
@@ -79,11 +84,54 @@ def write_atomic(path: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, path)
+    for attempt in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 49:
+                os.unlink(tmp)
+                raise
+            time.sleep(0.05)
 
 
-def write_chunks(text: str, out: Path, max_chars: int = 24000) -> list[str]:
+@contextlib.contextmanager
+def exclusive(path: Path, wait: float = 30, stale: float = 60):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.time() + wait
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL))
+            break
+        except (FileExistsError, PermissionError):
+            with contextlib.suppress(OSError):
+                if time.time() - path.stat().st_mtime > stale:
+                    path.unlink()
+            if time.time() > deadline:
+                fail(f"{path.name} is held by another process")
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        for _ in range(50):
+            try:
+                path.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.02)
+
+
+def est_tokens(text: str) -> int:
+    wide = sum(1 for c in text if ord(c) > 127)
+    return int((len(text) - wide) / 4 + wide / 1.5)
+
+
+def write_chunks(text: str, out: Path, max_tokens: int = 15000) -> dict:
     out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("*.md"):
+        old.unlink()
+    tokens = est_tokens(text)
+    max_chars = int(len(text) / max(tokens, 1) * max_tokens) or 1
     chunks, current = [], ""
     for block in re.split(r"(?m)^(?=#{1,3} )", text):
         if current and len(current) + len(block) > max_chars:
@@ -97,12 +145,9 @@ def write_chunks(text: str, out: Path, max_chars: int = 24000) -> list[str]:
             current = current[cut:]
     if current.strip():
         chunks.append(current)
-    paths = []
     for i, chunk in enumerate(chunks, 1):
-        p = out / f"{i:03d}.md"
-        p.write_text(chunk, encoding="utf-8")
-        paths.append(str(p))
-    return paths
+        (out / f"{i:03d}.md").write_text(chunk, encoding="utf-8")
+    return {"dir": str(out), "count": len(chunks), "est_tokens": tokens}
 
 
 @contextlib.contextmanager
@@ -120,7 +165,7 @@ def stdout_to_stderr():
 
 def emit(obj) -> None:
     sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(obj, ensure_ascii=False, indent=1))
+    print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
 
 def fail(reason: str, **extra) -> None:
